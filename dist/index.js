@@ -136,16 +136,34 @@ export default Plugin.define({
             ]);
             return JSON.parse(out);
         }
-        // Запасная модель, если base-модель сервера не определилась.
-        const FALLBACK_CHECK_MODEL = { providerID: "nvidia", id: "deepseek-ai/deepseek-v4.1-flash" };
         /**
-         * Модель для AI-проверки дубликатов.
-         * Приоритет: OPENCODE_ISSUE_CONFIG.checkModel → базовая модель сервера
-         * (её же применяет generate.text, когда в сессии нет явного выбора) → запасная.
+         * Модель для AI-проверки дубликатов, в порядке приоритета:
+         * 1. OPENCODE_ISSUE_CONFIG.checkModel — явная настройка пользователя;
+         * 2. модель текущей сессии — та, на которой пользователь уже работает
+         *    (гарантированно доступная и оплаченная в этой сессии);
+         * 3. базовая модель сервера (ctx.model.default) — может оказаться
+         *    недоступной (например, шлюз opencode с пустым балансом).
+         * Каждый кандат сверяется со списком моделей ctx.model.list(),
+         * чтобы не тратить запрос на несуществующую модель. Если рабочего
+         * кандидата нет — понятная ошибка вместо молчаливого пропуска шага.
          */
-        async function resolveCheckModel(options) {
-            if (options.checkModel)
-                return options.checkModel;
+        async function resolveCheckModel(options, sessionID) {
+            const candidates = [];
+            if (options.checkModel?.providerID && options.checkModel?.id) {
+                candidates.push({ providerID: options.checkModel.providerID, id: options.checkModel.id });
+            }
+            try {
+                if (sessionID) {
+                    const s = await ctx.session.get({ sessionID });
+                    const m = s?.data?.model ?? s?.model;
+                    if (m?.providerID && (m.id ?? m.modelID)) {
+                        candidates.push({ providerID: m.providerID, id: m.id ?? m.modelID });
+                    }
+                }
+            }
+            catch (e) {
+                console.error("[opencode-issue] Could not read session model:", e);
+            }
             try {
                 const d = await ctx.model.default();
                 // API отдаёт обёртку { location, data }
@@ -153,12 +171,72 @@ export default Plugin.define({
                 const providerID = m?.providerID ?? m?.provider?.id;
                 const id = m?.id ?? m?.modelID ?? m?.model?.id;
                 if (providerID && id)
-                    return { providerID, id };
+                    candidates.push({ providerID, id });
             }
             catch (e) {
                 console.error("[opencode-issue] Could not resolve default model:", e);
             }
-            return FALLBACK_CHECK_MODEL;
+            let available = null;
+            try {
+                const list = await ctx.model.list();
+                const arr = Array.isArray(list) ? list : (list?.data ?? []);
+                available = arr
+                    .map((x) => ({ providerID: x?.providerID, id: x?.id ?? x?.modelID }))
+                    .filter((x) => x.providerID && x.id);
+            }
+            catch (e) {
+                console.error("[opencode-issue] Could not list models:", e);
+            }
+            for (const c of candidates) {
+                if (!available)
+                    return c;
+                if (available.some((a) => a.providerID === c.providerID && a.id === c.id))
+                    return c;
+            }
+            throw new Error("не удалось определить рабочую модель для проверки дубликатов (кандидаты: " +
+                (candidates.length ? candidates.map((c) => `${c.providerID}/${c.id}`).join(", ") : "нет") +
+                "). Укажите модель вручную: OPENCODE_ISSUE_CONFIG={\"checkModel\":{\"providerID\":\"...\",\"id\":\"...\"}}");
+        }
+        /**
+         * Генерация текста моделью. ctx.generate.text устарел — используем
+         * текущий ctx.experimental.generate.text, с совместимым запасным путём.
+         */
+        async function generateText(model, prompt) {
+            try {
+                const r = await ctx.experimental.generate.text({ model, prompt });
+                return typeof r === "string" ? r : (r?.text ?? r?.data?.text ?? "");
+            }
+            catch (e) {
+                console.error("[opencode-issue] experimental.generate.text failed, trying legacy:", e);
+            }
+            const legacy = await ctx.generate?.text?.({ model, prompt });
+            return typeof legacy === "string" ? legacy : (legacy?.text ?? legacy?.data?.text ?? "");
+        }
+        /**
+         * Разбор ответа модели. Может прийти чистым JSON, в ```-ограде
+         * или с текстовым мусором вокруг — извлекаем первый JSON-объект.
+         * Обязательны translatedTitle и translatedBody, иначе ответ бесполезен.
+         */
+        function parseDuplicateCheck(raw) {
+            if (!raw)
+                return null;
+            let text = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+            const attempts = [text];
+            const embedded = text.match(/\{[\s\S]*\}/);
+            if (embedded)
+                attempts.push(embedded[0]);
+            for (const candidate of attempts) {
+                try {
+                    const parsed = JSON.parse(candidate);
+                    if (typeof parsed?.translatedTitle === "string" && typeof parsed?.translatedBody === "string") {
+                        return parsed;
+                    }
+                }
+                catch {
+                    // пробуем следующий вариант
+                }
+            }
+            return null;
         }
         async function loadDuplicateCheckInstruction() {
             try {
@@ -171,7 +249,11 @@ export default Plugin.define({
             }
             return DEFAULT_DUPLICATE_CHECK_INSTRUCTION;
         }
-        async function checkDuplicatesWithAI(options, title, body, owner, repo, platform, previewLanguage, submitLanguage) {
+        // Причина последнего неуспеха AI-проверки — показывается пользователю
+        // в ответе инструмента, чтобы молчаливой отправки без перевода не было.
+        let lastCheckError = null;
+        async function checkDuplicatesWithAI(options, title, body, owner, repo, platform, previewLanguage, submitLanguage, sessionID) {
+            lastCheckError = null;
             try {
                 const state = options.checkClosed === false ? "open" : "all";
                 let existing = [];
@@ -202,16 +284,19 @@ ${issuesBlock}
 Новое ишью:
 Заголовок: ${title}
 Описание: ${body}`;
-                // generate.text требует model в payload, поэтому резолвим модель явно:
-                // переопределение из конфига → базовая модель сервера → запасная.
-                const model = await resolveCheckModel(options);
-                const result = await ctx.generate.text({ model, prompt });
-                // Модель иногда оборачивает ответ в ```json ... ```
-                const raw = result.text.trim().replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
-                return JSON.parse(raw);
+                const model = await resolveCheckModel(options, sessionID);
+                const raw = await generateText(model, prompt);
+                const parsed = parseDuplicateCheck(raw);
+                if (!parsed) {
+                    lastCheckError = "модель не вернула разбираемый JSON с полями translatedTitle/translatedBody";
+                    console.error("[opencode-issue] Duplicate check failed:", lastCheckError, "raw:", raw.slice(0, 500));
+                    return null;
+                }
+                return parsed;
             }
             catch (e) {
-                console.error("Duplicate check failed:", e);
+                lastCheckError = String(e).slice(0, 300);
+                console.error("[opencode-issue] Duplicate check failed:", e);
                 return null;
             }
         }
@@ -494,7 +579,7 @@ ${issuesBlock}
                     const { owner, repo, platform } = repoInfo;
                     let duplicateResult = null;
                     if (options.duplicateCheck !== false) {
-                        duplicateResult = await checkDuplicatesWithAI(options, args.title, args.body, owner, repo, platform, options.previewLanguage || "ru", options.submitLanguage || "en");
+                        duplicateResult = await checkDuplicatesWithAI(options, args.title, args.body, owner, repo, platform, options.previewLanguage || "ru", options.submitLanguage || "en", context.sessionID);
                     }
                     const english = duplicateResult
                         ? { title: duplicateResult.translatedTitle, body: duplicateResult.translatedBody }
@@ -503,9 +588,14 @@ ${issuesBlock}
                         await showPreviewAndConfirm(context, args, english, duplicateResult, owner, repo);
                     }
                     const issue = await createIssue(options, english, args.labels, args.assignees, owner, repo, platform);
+                    // Если AI-проверка не удалась, не молчим: пользователь должен знать,
+                    // что ишью ушло без перевода и без проверки на дубликаты.
+                    const warning = options.duplicateCheck !== false && !duplicateResult && lastCheckError
+                        ? `\n\n⚠️ AI-проверка дубликатов и перевод не выполнены: ${lastCheckError}. Ишью создано с исходным текстом.`
+                        : "";
                     return {
-                        content: `Issue created in ${owner}/${repo}:\n${issue.output}`,
-                        metadata: { owner, repo, platform },
+                        content: `Issue created in ${owner}/${repo}:\n${issue.output}${warning}`,
+                        metadata: { owner, repo, platform, checked: duplicateResult !== null },
                     };
                 },
             });

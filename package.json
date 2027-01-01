@@ -1,19 +1,22 @@
 {
   "name": "opencode-issue",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "OpenCode plugin for creating issues with browser preview and translation",
   "main": "dist/index.js",
   "type": "module",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/index.js"
+  },
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch",
-    "link": "npm link && cd ~/.opencode && npm link opencode-issue-plugin"
+    "dev": "tsc --watch"
   },
   "keywords": ["opencode", "plugin", "issue", "github", "gitlab"],
   "license": "MIT",
   "dependencies": {
-    "@opencode-ai/plugin": "^1.18.29"
+    "@opencode/plugin": "^2.5.1"
   },
   "devDependencies": {
     "typescript": "^5.0.0",

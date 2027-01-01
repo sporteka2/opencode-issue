@@ -119,7 +119,7 @@ export OPENCODE_ISSUE_CONFIG='{
 |---|---|---|
 | `duplicateCheck` | `true` | Run the AI duplicate check |
 | `checkClosed` | `true` | Search all issues (`false` → open only) |
-| `checkModel` | — | `{ providerID, id }` of the model used for the check. **Omitted → the server's current model** |
+| `checkModel` | — | `{ providerID, id }` of the model used for the check. **Omitted → the current session's model, then the server's default model, validated against the model list** |
 | `previewLanguage` | `ru` | Language the preview is rendered in |
 | `submitLanguage` | `en` | Language the issue is submitted in |
 
@@ -161,9 +161,10 @@ The compiled output is ESM (`"type": "module"`).
 | `gh api` returns `HTTP 401` in the same run | Querying `gh api` anonymously works for **public** repositories only. |
 | Changes to `src/index.ts` seem ignored | The module is cached in the server process — restart the TUI instance. |
 | `opencode plugin list` prints `No plugins found` | Run it from your home directory; plugin discovery is working-directory relative. |
+| Log shows `configured plugin path must be a directory` | A `plugins` entry in `opencode.json(c)` points at a **file**. OpenCode 2 loads only directories or package names there — either point the entry at the plugin directory (its `package.json` `exports`) or rely on auto-discovery of `~/.opencode/plugin/`. |
 | No repository detected | Pass `owner` / `repo`, run inside a git repository with a remote, or set them in `OPENCODE_ISSUE_CONFIG`. |
 | Agent writes the issue as text instead of creating it | Say «создай ишью …» rather than «подготовь»; the tool description includes the trigger phrases, but a vague "prepare a draft" can be read as a text request. |
-| Issue created without translation, no "Дубликаты" tab | The AI duplicate check failed silently. The model must resolve — check `ctx.model.default()` or set `checkModel` in `OPENCODE_ISSUE_CONFIG`. Provider timeouts show up as `ProviderRequestError: Timed out waiting for response headers` in the OpenCode log. |
+| Issue created without translation, no "Дубликаты" tab | The tool result now ends with a `⚠️ AI-проверка …` warning naming the cause. Usual causes: no usable model for the check (set `checkModel` in `OPENCODE_ISSUE_CONFIG`), or the resolved default model is billed and out of balance (`ProviderRequestError: ... Your balance is empty`). |
 
 ## License
 
